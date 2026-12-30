@@ -393,6 +393,58 @@ fn io_errors_short_io_copy_range_and_virtual_sizes() -> Result<(), Box<dyn Error
 }
 
 #[test]
+fn progress_counts_only_what_the_destination_took() -> Result<(), Box<dyn Error>> {
+    const MIB: u64 = 1024 * 1024;
+    let _serial = serial()?;
+    for base in [qd(), no_tmpfile()] {
+        // The second wait stays blocked long enough for progress to be reported, then fails.
+        let m = mounts(qd(), |_| {
+            let stalls = q_before(base, Op::AwaitWriteBack, "*", 1, || {
+                thread::sleep(Duration::from_millis(600));
+            });
+            q_fail(stalls, Op::AwaitWriteBack, "*", 1, Errno::IO)
+        })?;
+        let source = m.source(&patterned(40 * MIB as usize))?;
+        let request = paste_req(
+            9,
+            &m.destination,
+            vec![paste_item(&source, TransferConflict::FailIfExists)],
+            false,
+        );
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let emitted = events.clone();
+        let _operation = LocalOperationProvider.paste(
+            request,
+            Rc::new(move |event| emitted.borrow_mut().push(event)),
+        );
+        drive_until_transfer_settles(&events);
+        let events = events.take();
+        assert!(matches!(
+            events.last(),
+            Some(OperationEvent::TransferFailed { .. })
+        ));
+        assert_eq!(counted_bytes(&events), Some(8 * MIB));
+        assert_eq!(m.destination_scope.count(Op::Write), 24);
+        assert!(names(&m.destination)?.is_empty());
+    }
+
+    let m = mounts(qd(), |_| {
+        q_fail(qd(), Op::StartWriteBack, "*", 0, Errno::NOSPC)
+    })?;
+    let err = copy(&m.source(b"contents")?, &m.target()).expect_err("full disk");
+    assert!(err.matches(gio::IOErrorEnum::NoSpace) && names(&m.destination)?.is_empty());
+
+    let m = mounts(qd(), |_| {
+        let unsupported = q_fail(qd(), Op::StartWriteBack, "*", 0, Errno::NOSYS);
+        q_fail(unsupported, Op::AwaitWriteBack, "*", 0, Errno::NOSYS)
+    })?;
+    let data = patterned(20 * MIB as usize);
+    copy(&m.source(&data)?, &m.target())?;
+    assert!(fs::read(m.target())? == data);
+    Ok(())
+}
+
+#[test]
 fn sparse_files_hole_preservation_fallbacks_and_growth_accounting() -> Result<(), Box<dyn Error>> {
     let _serial = serial()?;
     let write_sparse = |path: &Path, trailing_hole: bool| -> io::Result<u64> {

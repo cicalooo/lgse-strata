@@ -34,6 +34,8 @@ pub enum Op {
     SetLen,
     SeekData,
     SeekHole,
+    StartWriteBack,
+    AwaitWriteBack,
     SyncData,
     SyncFs,
     SyncDir,

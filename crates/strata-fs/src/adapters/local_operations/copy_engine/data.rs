@@ -24,6 +24,10 @@ use crate::adapters::{
 
 const MIB: usize = 1 << 20;
 
+/// A copy leaves at most two of these in the page cache, so that is all a
+/// cancelled one still has to send before its file closes.
+const WINDOW: usize = 8 * MIB;
+
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Network {
     Nfs,
@@ -127,10 +131,11 @@ impl Route {
                 && (target_network != Some(Network::Smb) || has_copy_fixes(Network::Smb)),
             // A larger NFS request becomes an asynchronous COPY that costs
             // seconds whatever its size.
-            copy_range: copy_range.then_some(if target_network == Some(Network::Nfs) {
-                2 * MIB
-            } else {
-                64 * MIB
+            copy_range: copy_range.then_some(match target_network {
+                Some(Network::Nfs) => 2 * MIB,
+                Some(_) => 64 * MIB,
+                // The kernel copies through the page cache here.
+                None => WINDOW,
             }),
             holes: sparse(source_stat) && stores_holes(target) && reports_holes(source_family()),
         }
@@ -200,6 +205,79 @@ enum Walked {
     Dense(u64),
 }
 
+/// Counts bytes once the destination has them. A write only reaches the page
+/// cache, which takes gigabytes at memory speed.
+struct Landing<'a, P> {
+    fs: &'a dyn FsOps,
+    target: BorrowedFd<'a>,
+    landed: u64,
+    sent: u64,
+    written: u64,
+    progress: P,
+}
+
+impl<'a, P: FnMut(u64)> Landing<'a, P> {
+    fn new(fs: &'a dyn FsOps, target: BorrowedFd<'a>, progress: P) -> Self {
+        Self {
+            fs,
+            target,
+            landed: 0,
+            sent: 0,
+            written: 0,
+            progress,
+        }
+    }
+
+    fn wrote(&mut self, bytes: u64) -> Result<(), Failure> {
+        self.written += bytes;
+        if self.written - self.sent < WINDOW as u64 {
+            return Ok(());
+        }
+        self.send()?;
+        self.land(self.sent)?;
+        self.sent = self.written;
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<(), Failure> {
+        // shortcut: files under 1 MiB count once their write-out starts, as waiting for each
+        // would slow folders of small files; wait for them in batches if their speed misleads.
+        if self.written < MIB as u64 {
+            self.send()?;
+            (self.progress)(self.written);
+            return Ok(());
+        }
+        self.land(self.written)
+    }
+
+    fn send(&self) -> Result<(), Failure> {
+        self.write_back(self.sent, self.written, false)
+    }
+
+    fn land(&mut self, end: u64) -> Result<(), Failure> {
+        self.write_back(self.landed, end, true)?;
+        (self.progress)(end - self.landed);
+        self.landed = end;
+        Ok(())
+    }
+
+    fn write_back(&self, from: u64, to: u64, wait: bool) -> Result<(), Failure> {
+        // A length of 0 would reach to the end of the file.
+        if from == to {
+            return Ok(());
+        }
+        loop {
+            match self.fs.write_back(self.target, from, to - from, wait) {
+                Err(Errno::INTR) => {}
+                // No page cache to write out, as on some FUSE mounts.
+                Err(Errno::NOSYS | Errno::INVAL | Errno::SPIPE) => return Ok(()),
+                Err(error) if is_unsupported(error) => return Ok(()),
+                done => return done.map_err(Failure::from),
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Data {
     buffer: Vec<u8>,
@@ -245,19 +323,22 @@ impl Data {
             source,
             target,
         };
+        let mut landing = Landing::new(fs, target, progress);
         let mut offset = 0;
         if route.holes {
-            match self.copy_data_ranges(ends, route, size, &mut progress)? {
+            match self.copy_data_ranges(ends, route, size, &mut landing)? {
                 // Then whatever the source gained past `size`.
                 Walked::Done => {
-                    self.read_write(ends, size, Until::End(size), &mut progress, None)?;
+                    self.read_write(ends, size, Until::End(size), &mut landing, None)?;
+                    landing.finish()?;
                     return Ok(None);
                 }
                 Walked::Dense(from) => offset = from,
             }
         }
-        self.copy_span(ends, route, offset, Until::End(size), &mut progress)
-            .map(Some)
+        let end = self.copy_span(ends, route, offset, Until::End(size), &mut landing)?;
+        landing.finish()?;
+        Ok(Some(end))
     }
 
     pub(super) fn copy_digested(
@@ -266,7 +347,7 @@ impl Data {
         cancelled: &AtomicBool,
         (source, target): (BorrowedFd<'_>, BorrowedFd<'_>),
         size: u64,
-        mut progress: impl FnMut(u64),
+        progress: impl FnMut(u64),
     ) -> Result<(digest::Digest, u64), Failure> {
         let ends = Ends {
             fs,
@@ -275,7 +356,9 @@ impl Data {
             target,
         };
         let mut digest = digest::Context::new(&digest::SHA256);
-        let end = self.read_write(ends, 0, Until::End(size), &mut progress, Some(&mut digest))?;
+        let mut landing = Landing::new(fs, target, progress);
+        let end = self.read_write(ends, 0, Until::End(size), &mut landing, Some(&mut digest))?;
+        landing.finish()?;
         Ok((digest.finish(), end))
     }
 
@@ -284,7 +367,7 @@ impl Data {
         ends: Ends<'_>,
         route: &Route,
         size: u64,
-        progress: &mut impl FnMut(u64),
+        landing: &mut Landing<'_, impl FnMut(u64)>,
     ) -> Result<Walked, Failure> {
         let mut offset = 0;
         while offset < size {
@@ -308,9 +391,9 @@ impl Data {
             if data == 0 && hole == size {
                 return Ok(Walked::Dense(0));
             }
-            progress(data - offset);
+            landing.wrote(data - offset)?;
             if data < hole {
-                self.copy_span(ends, route, data, Until::At(hole), progress)?;
+                self.copy_span(ends, route, data, Until::At(hole), landing)?;
             }
             offset = hole;
         }
@@ -326,11 +409,11 @@ impl Data {
         route: &Route,
         mut offset: u64,
         until: Until,
-        progress: &mut impl FnMut(u64),
+        landing: &mut Landing<'_, impl FnMut(u64)>,
     ) -> Result<u64, Failure> {
         if let Some(largest) = route.copy_range.filter(|_| !self.copy_range_slow) {
             match (
-                self.copy_ranges(ends, (offset, until.expected()), largest, progress)?,
+                self.copy_ranges(ends, (offset, until.expected()), largest, landing)?,
                 until,
             ) {
                 (Ranged::Done, Until::At(end)) => return Ok(end),
@@ -345,7 +428,7 @@ impl Data {
                 }
             }
         }
-        self.read_write(ends, offset, until, progress, None)
+        self.read_write(ends, offset, until, landing, None)
     }
 
     fn copy_ranges(
@@ -353,7 +436,7 @@ impl Data {
         ends: Ends<'_>,
         (mut offset, end): (u64, u64),
         largest: usize,
-        progress: &mut impl FnMut(u64),
+        landing: &mut Landing<'_, impl FnMut(u64)>,
     ) -> Result<Ranged, Failure> {
         let mut chunk = MIB.min(largest);
         loop {
@@ -387,7 +470,7 @@ impl Data {
                 return Ok(Ranged::From(offset));
             }
             offset += copied as u64;
-            progress(copied as u64);
+            landing.wrote(copied as u64)?;
             if offset >= end {
                 return Ok(Ranged::Done);
             }
@@ -408,7 +491,7 @@ impl Data {
         ends: Ends<'_>,
         mut offset: u64,
         until: Until,
-        progress: &mut impl FnMut(u64),
+        landing: &mut Landing<'_, impl FnMut(u64)>,
         mut digest: Option<&mut digest::Context>,
     ) -> Result<u64, Failure> {
         // Sized by what is left, so copying a small file maps no large buffer.
@@ -455,7 +538,7 @@ impl Data {
                 }
             }
             offset += read as u64;
-            progress(read as u64);
+            landing.wrote(read as u64)?;
         }
     }
 }
